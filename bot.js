@@ -2,11 +2,14 @@ import { Client, GatewayIntentBits, REST, Routes } from 'discord.js';
 import { joinVoiceChannel, createAudioPlayer, createAudioResource, AudioPlayerStatus, VoiceConnectionStatus, EndBehaviorType } from '@discordjs/voice';
 import OpenAI from 'openai';
 import fetch from 'node-fetch';
+import fs from 'fs';
+import path from 'path';
+import { tmpdir } from 'os';
 
 const DISCORD_TOKEN = process.env.DISCORD_BOT_TOKEN;
 const APPLICATION_ID = process.env.DISCORD_APPLICATION_ID;
 const OPENAI_API_KEY = process.env.OPENAI_API_KEY;
-const BASE44_API_URL = process.env.BASE44_API_URL; // Your Base44 app URL
+const BASE44_API_URL = process.env.BASE44_API_URL;
 const BASE44_SERVICE_KEY = process.env.BASE44_SERVICE_ROLE_KEY;
 
 const openai = new OpenAI({ apiKey: OPENAI_API_KEY });
@@ -35,8 +38,45 @@ async function logActivity(data) {
     }
 }
 
-function sleep(ms) {
-    return new Promise(resolve => setTimeout(resolve, ms));
+async function checkUserAccess(discordUserId) {
+    try {
+        const response = await fetch(`${BASE44_API_URL}/api/entities/User?filter=${encodeURIComponent(JSON.stringify({ discord_user_id: discordUserId }))}`, {
+            headers: {
+                'Authorization': `Bearer ${BASE44_SERVICE_KEY}`
+            }
+        });
+        
+        const users = await response.json();
+        
+        if (users.length > 0) {
+            const user = users[0];
+            if (user.has_free_access === true) {
+                console.log('User has free access:', discordUserId);
+                return true;
+            }
+        }
+        
+        const subResponse = await fetch(`${BASE44_API_URL}/api/entities/Subscription?filter=${encodeURIComponent(JSON.stringify({ discord_user_id: discordUserId }))}`, {
+            headers: {
+                'Authorization': `Bearer ${BASE44_SERVICE_KEY}`
+            }
+        });
+        
+        const subscriptions = await subResponse.json();
+        
+        if (subscriptions.length > 0) {
+            const sub = subscriptions[0];
+            const hasAccess = sub.status === 'active' || sub.status === 'trialing';
+            console.log('User subscription status:', sub.status, 'Access:', hasAccess);
+            return hasAccess;
+        }
+        
+        console.log('No access found for user:', discordUserId);
+        return false;
+    } catch (error) {
+        console.error('Access check error:', error);
+        return false;
+    }
 }
 
 async function getChatResponse(message) {
@@ -66,23 +106,54 @@ async function getChatResponse(message) {
 
 async function transcribeAudio(audioBuffer) {
     try {
+        console.log('Audio buffer size:', audioBuffer.length);
+        
         if (audioBuffer.length < 1000) {
+            console.log('Audio too short');
             return null;
         }
 
-        const blob = new Blob([audioBuffer], { type: 'audio/ogg' });
-        const file = new File([blob], 'audio.ogg', { type: 'audio/ogg' });
+        // Convert PCM to WAV format
+        const tempPath = path.join(tmpdir(), `audio-${Date.now()}.wav`);
+        
+        // Write WAV header (16-bit PCM, 48kHz stereo - Discord's format)
+        const wavHeader = Buffer.alloc(44);
+        wavHeader.write('RIFF', 0);
+        wavHeader.writeUInt32LE(36 + audioBuffer.length, 4);
+        wavHeader.write('WAVE', 8);
+        wavHeader.write('fmt ', 12);
+        wavHeader.writeUInt32LE(16, 16); // fmt chunk size
+        wavHeader.writeUInt16LE(1, 20); // PCM format
+        wavHeader.writeUInt16LE(2, 22); // 2 channels (stereo)
+        wavHeader.writeUInt32LE(48000, 24); // 48kHz sample rate
+        wavHeader.writeUInt32LE(48000 * 2 * 2, 28); // byte rate
+        wavHeader.writeUInt16LE(4, 32); // block align
+        wavHeader.writeUInt16LE(16, 34); // bits per sample
+        wavHeader.write('data', 36);
+        wavHeader.writeUInt32LE(audioBuffer.length, 40);
+        
+        const wavBuffer = Buffer.concat([wavHeader, audioBuffer]);
+        fs.writeFileSync(tempPath, wavBuffer);
+        
+        console.log('WAV file created:', tempPath);
+        
+        // Create proper File object for OpenAI
+        const fileStream = fs.createReadStream(tempPath);
         
         const transcription = await openai.audio.transcriptions.create({
-            file: file,
+            file: fileStream,
             model: 'whisper-1',
             language: 'en'
         });
         
-        console.log('Transcription:', transcription.text);
+        console.log('✅ Transcription:', transcription.text);
+        
+        // Cleanup
+        fs.unlinkSync(tempPath);
+        
         return transcription.text;
     } catch (error) {
-        console.error('Transcription error:', error);
+        console.error('Transcription error:', error.message);
         return null;
     }
 }
@@ -105,9 +176,12 @@ async function textToSpeech(text) {
 
 function detectWakeWord(text) {
     const normalized = text.toLowerCase().trim();
-    return normalized.includes('hey miniwichtv') || 
+    const detected = normalized.includes('hey miniwichtv') || 
            normalized.includes('hey mini witch') ||
            normalized.includes('hi miniwichtv');
+    
+    console.log('Wake word check:', normalized, '→', detected);
+    return detected;
 }
 
 function handleVoiceInput(connection, userId, userName, guildId, channelId) {
@@ -143,7 +217,7 @@ function handleVoiceInput(connection, userId, userName, guildId, channelId) {
             
             if (!transcription) return;
 
-            console.log(`✅ Heard: "${transcription}"`);
+            console.log(`User said: "${transcription}"`);
 
             if (detectWakeWord(transcription)) {
                 console.log('🎯 Wake word detected!');
@@ -155,6 +229,8 @@ function handleVoiceInput(connection, userId, userName, guildId, channelId) {
                     .replace(/hi miniwichtv/gi, '')
                     .trim();
 
+                console.log('Query:', query);
+
                 let response;
                 if (!query || query.length < 3) {
                     response = "Yes? How can I help you?";
@@ -162,7 +238,7 @@ function handleVoiceInput(connection, userId, userName, guildId, channelId) {
                     response = await getChatResponse(query);
                 }
                 
-                console.log('💬 Response:', response);
+                console.log('Response:', response);
                 await speakResponse(connection, response);
 
                 await logActivity({
@@ -172,7 +248,7 @@ function handleVoiceInput(connection, userId, userName, guildId, channelId) {
                     channel_name: 'Voice Channel',
                     user_name: userName,
                     user_id: userId,
-                    activity_type: 'voice_input',
+                    activity_type: 'voice_join',
                     content: query,
                     response: response
                 });
@@ -183,13 +259,13 @@ function handleVoiceInput(connection, userId, userName, guildId, channelId) {
 
 async function speakResponse(connection, text) {
     try {
+        console.log('🔊 Speaking:', text);
+        
         const audioBuffer = await textToSpeech(text);
         if (!audioBuffer) return;
 
-        const { writeFileSync, unlinkSync } = await import('fs');
-        const tempFile = `/tmp/audio-${Date.now()}.mp3`;
-        
-        writeFileSync(tempFile, audioBuffer);
+        const tempFile = path.join(tmpdir(), `response-${Date.now()}.mp3`);
+        fs.writeFileSync(tempFile, audioBuffer);
 
         const player = createAudioPlayer();
         const resource = createAudioResource(tempFile);
@@ -198,7 +274,11 @@ async function speakResponse(connection, text) {
         player.play(resource);
 
         player.on(AudioPlayerStatus.Idle, () => {
-            unlinkSync(tempFile);
+            try {
+                fs.unlinkSync(tempFile);
+            } catch (error) {
+                console.error('Cleanup error:', error);
+            }
         });
     } catch (error) {
         console.error('Speak error:', error);
@@ -239,10 +319,10 @@ const commands = [
     },
 ];
 
+const rest = new REST({ version: '10' }).setToken(DISCORD_TOKEN);
+
 client.once('ready', async () => {
-    console.log(`✅ Logged in as ${client.user.tag}`);
-    
-    const rest = new REST({ version: '10' }).setToken(DISCORD_TOKEN);
+    console.log(`✅ Bot online as ${client.user.tag}`);
     
     try {
         await rest.put(
@@ -251,14 +331,26 @@ client.once('ready', async () => {
         );
         console.log('✅ Commands registered');
     } catch (error) {
-        console.error('❌ Command registration error:', error);
+        console.error('Command registration error:', error);
     }
 });
 
 client.on('messageCreate', async (message) => {
     if (message.author.bot) return;
 
-    if (message.mentions.has(client.user) || message.content.toLowerCase().includes('miniwichtv')) {
+    const botMentioned = message.mentions.has(client.user);
+    
+    if (botMentioned) {
+        const hasAccess = await checkUserAccess(message.author.id);
+
+        if (!hasAccess) {
+            await message.reply(
+                "🔒 Hey! Subscribe for £9.99/month to unlock me!\n" +
+                "Your Discord ID: `" + message.author.id + "`"
+            );
+            return;
+        }
+
         const cleanContent = message.content.replace(/<@!?\d+>/g, '').trim();
         const response = await getChatResponse(cleanContent);
         
@@ -284,11 +376,22 @@ client.on('interactionCreate', async (interaction) => {
     const { commandName, member, guild } = interaction;
 
     try {
+        const hasAccess = await checkUserAccess(member.user.id);
+
+        if (!hasAccess) {
+            await interaction.reply({
+                content: "🔒 Subscribe for £9.99/month to use miniwichtv!\n" +
+                    "Your Discord ID: `" + member.user.id + "`",
+                ephemeral: true
+            });
+            return;
+        }
+
         if (commandName === 'join') {
             const voiceChannel = member.voice.channel;
             
             if (!voiceChannel) {
-                await interaction.reply('You need to be in a voice channel first!');
+                await interaction.reply('Join a voice channel first!');
                 return;
             }
 
@@ -314,6 +417,18 @@ client.on('interactionCreate', async (interaction) => {
             });
 
             await interaction.reply(`✨ Joined ${voiceChannel.name}! Say "Hey miniwichtv" to talk!`);
+            
+            await logActivity({
+                server_name: guild.name,
+                server_id: guild.id,
+                channel_name: voiceChannel.name,
+                channel_id: voiceChannel.id,
+                user_name: member.user.username,
+                user_id: member.user.id,
+                activity_type: 'voice_join',
+                content: 'Bot joined voice',
+                response: 'Listening for wake word'
+            });
         }
 
         if (commandName === 'leave') {
@@ -322,9 +437,9 @@ client.on('interactionCreate', async (interaction) => {
             if (connection) {
                 connection.destroy();
                 activeVoiceConnections.delete(guild.id);
-                await interaction.reply('👋 Left the voice channel!');
+                await interaction.reply('👋 Left voice!');
             } else {
-                await interaction.reply('I\'m not in a voice channel!');
+                await interaction.reply('Not in voice!');
             }
         }
 
@@ -367,8 +482,10 @@ client.on('interactionCreate', async (interaction) => {
     } catch (error) {
         console.error('Command error:', error);
         const reply = interaction.replied || interaction.deferred ? 'editReply' : 'reply';
-        await interaction[reply]('Sorry, something went wrong!');
+        await interaction[reply]('Error: ' + error.message);
     }
 });
 
 client.login(DISCORD_TOKEN);
+
+console.log('🚀 Bot starting...');
