@@ -1,0 +1,17 @@
+{
+  "name": "miniwichtv-bot",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "start": "node bot.js"
+  },
+  "dependencies": {
+    "discord.js": "^14.14.1",
+    "@discordjs/voice": "^0.16.1",
+    "openai": "^4.28.0",
+    "node-fetch": "^3.3.2",
+    "@discordjs/opus": "^0.9.0",
+    "sodium-native": "^4.0.4",
+    "ffmpeg-static": "^5.2.0"
+  }
+}
